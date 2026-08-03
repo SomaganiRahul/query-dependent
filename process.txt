@@ -1,0 +1,331 @@
+"""
+app.py — Women Safety Analytics (Advanced)
+"""
+
+import os
+import cv2
+import csv
+import json
+import time
+import queue
+import threading
+import numpy as np
+import logging
+from datetime import datetime
+from collections import deque
+from flask import Flask, render_template, request, Response, redirect, url_for, flash, jsonify
+
+from detect import analyze_frame
+from model.keypoint_classifier import KeyPointClassifier  # type: ignore
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ── MediaPipe — graceful fallback for old and new API versions ────────────────
+_mp_hands_cls = None
+try:
+    import mediapipe as mp
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+        _mp_hands_cls = mp.solutions.hands.Hands
+        logger.info("MediaPipe hands loaded (legacy API).")
+    else:
+        logger.warning("mediapipe.solutions.hands not found — gesture detection disabled.")
+except Exception as e:
+    logger.warning(f"mediapipe unavailable: {e} — gesture detection disabled.")
+
+# ── pygame (local only) ───────────────────────────────────────────────────────
+_DOCKER = bool(os.environ.get("DOCKER"))
+BUZZER_SOUND = None
+if not _DOCKER:
+    try:
+        import pygame
+        pygame.mixer.init()
+        BUZZER_SOUND = "alert.mp3"
+    except Exception:
+        pass
+
+def play_buzzer():
+    if BUZZER_SOUND:
+        try:
+            import pygame
+            pygame.mixer.music.load(BUZZER_SOUND)
+            pygame.mixer.music.play()
+        except Exception:
+            pass
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "supersecretkey_change_in_prod")
+
+# ── Global state ──────────────────────────────────────────────────────────────
+cap: cv2.VideoCapture = None
+stream_active: bool   = False
+_latest_stats: dict   = {"male": 0, "female": 0, "alerts": [], "is_night": False}
+_incident_log: deque  = deque(maxlen=200)
+_sse_clients: list    = []
+_heatmap_acc          = None
+_heatmap_lock         = threading.Lock()
+INCIDENT_CSV          = "incidents.csv"
+
+# ── Keypoint classifier ───────────────────────────────────────────────────────
+_kpc = None
+_kpc_labels = []
+try:
+    _kpc = KeyPointClassifier()
+    label_path = "model/keypoint_classifier/keypoint_classifier_label.csv"
+    with open(label_path, encoding="utf-8-sig") as f:
+        _kpc_labels = [row[0] for row in csv.reader(f) if row]
+except Exception as e:
+    logger.warning(f"Keypoint classifier unavailable: {e}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _calc_landmark_list(image, landmarks):
+    ih, iw = image.shape[:2]
+    return [[int(lm.x * iw), int(lm.y * ih)] for lm in landmarks.landmark]
+
+
+def _pre_process_landmark(landmark_list):
+    bx, by = landmark_list[0]
+    temp = [[x - bx, y - by] for x, y in landmark_list]
+    flat = [v for pt in temp for v in pt]
+    mx = max(map(abs, flat)) or 1
+    return [n / mx for n in flat]
+
+
+def _record_incident(alert_type, male_count, female_count):
+    ts = datetime.now().isoformat(timespec="seconds")
+    entry = {"timestamp": ts, "alert": alert_type,
+             "male": male_count, "female": female_count}
+    _incident_log.appendleft(entry)
+    try:
+        with open(INCIDENT_CSV, "a", newline="") as f:
+            csv.DictWriter(f, fieldnames=entry.keys()).writerow(entry)
+    except Exception:
+        pass
+
+
+def _push_sse(data: dict):
+    dead = []
+    for q in _sse_clients:
+        try:
+            q.put_nowait(data)
+        except queue.Full:
+            dead.append(q)
+    for q in dead:
+        _sse_clients.remove(q)
+
+
+def _update_heatmap(frame, body_boxes):
+    global _heatmap_acc
+    with _heatmap_lock:
+        if _heatmap_acc is None or _heatmap_acc.shape[:2] != frame.shape[:2]:
+            _heatmap_acc = np.zeros(frame.shape[:2], dtype=np.float32)
+        for (x1, y1, x2, y2) in body_boxes:
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            cv2.circle(_heatmap_acc, (cx, cy), 40, 1.0, -1)
+        _heatmap_acc *= 0.97
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Frame generator
+# ─────────────────────────────────────────────────────────────────────────────
+
+def generate_frames():
+    global _latest_stats
+
+    # Build hands detector if mediapipe is available
+    hands = None
+    if _mp_hands_cls is not None:
+        try:
+            hands = _mp_hands_cls(
+                static_image_mode=False,
+                max_num_hands=2,
+                min_detection_confidence=0.7,
+                min_tracking_confidence=0.5,
+            )
+        except Exception as e:
+            logger.warning(f"Could not create Hands instance: {e}")
+
+    try:
+        while cap and cap.isOpened():
+            ok, frame = cap.read()
+            if not ok:
+                time.sleep(0.03)
+                continue
+
+            result_img, analysis = analyze_frame(frame)
+            _update_heatmap(frame, [p.box for p in analysis.persons])
+
+            # ── Gesture / SOS detection ───────────────────────────────────────
+            if hands is not None and _kpc is not None:
+                try:
+                    rgb = cv2.cvtColor(result_img, cv2.COLOR_BGR2RGB)
+                    rgb.flags.writeable = False
+                    hand_results = hands.process(rgb)
+                    rgb.flags.writeable = True
+
+                    if hand_results.multi_hand_landmarks:
+                        body_boxes = [p.box for p in analysis.persons]
+                        for hl in hand_results.multi_hand_landmarks:
+                            lm_list = _calc_landmark_list(result_img, hl)
+                            pre = _pre_process_landmark(lm_list)
+                            sign_id = _kpc(pre)
+                            for (bx1, by1, bx2, by2) in body_boxes:
+                                hand_ys = [y for _, y in lm_list]
+                                if min(hand_ys) < by1:
+                                    label = _kpc_labels[sign_id] if 0 <= sign_id < len(_kpc_labels) else ""
+                                    if label:
+                                        analysis.alerts.append("SOS_GESTURE")
+                                        play_buzzer()
+                                        cv2.putText(result_img, f"Gesture: {label}",
+                                                    (lm_list[0][0], lm_list[0][1] - 10),
+                                                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
+                except Exception as e:
+                    logger.debug(f"Gesture detection error: {e}")
+
+            # ── Record & broadcast ────────────────────────────────────────────
+            for alert in analysis.alerts:
+                _record_incident(alert, analysis.male_count, analysis.female_count)
+
+            _latest_stats = {
+                "male": analysis.male_count,
+                "female": analysis.female_count,
+                "alerts": list(dict.fromkeys(analysis.alerts)),
+                "is_night": analysis.is_night,
+            }
+            _push_sse(_latest_stats)
+
+            _, buf = cv2.imencode(".jpg", result_img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n")
+
+    finally:
+        if hands is not None:
+            hands.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Routes
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.route("/")
+def index():
+    return render_template("index.html", streaming=stream_active)
+
+
+@app.route("/start_webcam", methods=["POST"])
+def start_webcam():
+    global cap, stream_active
+
+    if cap:
+        cap.release()
+        cap = None
+
+    ip_address = request.form.get("ip_address", "").strip()
+    use_local  = request.form.get("use_local") == "1"
+
+    if use_local:
+        cap = cv2.VideoCapture(0)
+        source_label = "local webcam"
+    elif ip_address:
+        if "://" in ip_address:
+            video_url = ip_address
+        else:
+            video_url = f"http://{ip_address}/video"
+        cap = cv2.VideoCapture(video_url)
+        cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000)
+        cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
+        source_label = video_url
+        logger.info(f"Connecting to: {video_url}")
+    else:
+        flash("Enter an IP address or check 'Local webcam'.", "error")
+        return redirect(url_for("index"))
+
+    if not cap.isOpened():
+        cap = None
+        flash(f"Could not open stream: {source_label}. Check IP/port and that the camera app is running.", "error")
+        return redirect(url_for("index"))
+
+    ok, _ = cap.read()
+    if not ok:
+        cap.release()
+        cap = None
+        flash(f"Connected to {source_label} but no frame received. Try a different URL format.", "error")
+        return redirect(url_for("index"))
+
+    stream_active = True
+    return Response(generate_frames(), content_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/stop_webcam", methods=["POST"])
+def stop_webcam():
+    global cap, stream_active
+    if cap:
+        cap.release()
+        cap = None
+    stream_active = False
+    flash("Stream stopped.", "info")
+    return redirect(url_for("index"))
+
+
+@app.route("/events")
+def sse_events():
+    q = queue.Queue(maxsize=10)
+    _sse_clients.append(q)
+
+    def stream():
+        try:
+            while True:
+                try:
+                    data = q.get(timeout=25)
+                    yield f"data: {json.dumps(data)}\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        except GeneratorExit:
+            pass
+        finally:
+            if q in _sse_clients:
+                _sse_clients.remove(q)
+
+    return Response(stream(), content_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/incident_log")
+def incident_log():
+    limit = min(int(request.args.get("limit", 50)), 200)
+    return jsonify(list(_incident_log)[:limit])
+
+
+@app.route("/stats")
+def stats():
+    return jsonify(_latest_stats)
+
+
+@app.route("/heatmap")
+def heatmap():
+    with _heatmap_lock:
+        if _heatmap_acc is None:
+            return "No heatmap data yet.", 204
+        norm = cv2.normalize(_heatmap_acc, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        colored = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
+    _, buf = cv2.imencode(".png", colored)
+    return Response(buf.tobytes(), content_type="image/png")
+
+
+@app.route("/snapshot")
+def snapshot():
+    if cap is None or not cap.isOpened():
+        return "No stream active.", 503
+    ok, frame = cap.read()
+    if not ok:
+        return "Could not grab frame.", 503
+    result_img, _ = analyze_frame(frame)
+    _, buf = cv2.imencode(".jpg", result_img)
+    return Response(buf.tobytes(), content_type="image/jpeg")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5001, debug=False, threaded=True)
